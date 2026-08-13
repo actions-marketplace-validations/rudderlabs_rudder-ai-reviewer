@@ -1,4 +1,5 @@
 import { context } from '@actions/github';
+import { NotPullRequestContextError } from '@core/shared/errors';
 
 export interface GitHubPRContext {
   owner: string;
@@ -13,7 +14,7 @@ export function extractGitHubPRContext(): GitHubPRContext {
   const { payload, repo } = context;
 
   if (!payload.pull_request) {
-    throw new Error('Not running in pull request context');
+    throw new NotPullRequestContextError();
   }
 
   return {

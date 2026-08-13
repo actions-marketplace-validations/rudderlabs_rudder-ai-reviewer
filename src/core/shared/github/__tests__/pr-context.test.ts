@@ -1,3 +1,4 @@
+import { NotPullRequestContextError } from '@core/shared/errors';
 import { extractGitHubPRContext } from '../pr-context';
 
 jest.mock('@actions/github', () => ({
@@ -39,7 +40,7 @@ describe('extractGitHubPRContext', () => {
       repo: 'test-repo',
     };
 
-    expect(() => extractGitHubPRContext()).toThrow('Not running in pull request context');
+    expect(() => extractGitHubPRContext()).toThrow(NotPullRequestContextError);
   });
 
   it('should throw when pull_request is null', () => {
@@ -51,6 +52,6 @@ describe('extractGitHubPRContext', () => {
       repo: 'test-repo',
     };
 
-    expect(() => extractGitHubPRContext()).toThrow('Not running in pull request context');
+    expect(() => extractGitHubPRContext()).toThrow(NotPullRequestContextError);
   });
 });

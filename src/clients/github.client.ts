@@ -1,12 +1,32 @@
-import * as core from '@actions/core';
 import type { getOctokit } from '@actions/github';
-import { FileStatus } from '@core/pr-changes-detector';
+import type {
+  ChangeRequestContext,
+  ProviderCommentReference,
+  ProviderInlineComment,
+  ProviderPRMetadata,
+  ProviderRepositoryMetadata,
+  SCMProvider,
+} from '@core/providers';
+import { logger } from '@core/logging/logger';
 import type { GitHubPRContext } from '@core/shared/github';
 import { GitHubPRMetadata } from '@custom-types/github.types';
 import type { InlineComment } from '@custom-types/review.types';
 
-export class GitHubClient {
+export class GitHubClient implements SCMProvider {
+  readonly id = 'github' as const;
+
   constructor(private readonly octokit: ReturnType<typeof getOctokit>) {}
+
+  private toGitHubPRContext(context: ChangeRequestContext | GitHubPRContext): GitHubPRContext {
+    if ('prNumber' in context) {
+      return context;
+    }
+    return {
+      owner: context.owner,
+      repo: context.repo,
+      prNumber: context.number,
+    };
+  }
 
   /**
    * Fetches repository metadata (visibility, languages, primary language)
@@ -14,26 +34,22 @@ export class GitHubClient {
    * @param owner - Repository owner
    * @param repo - Repository name
    */
+  async getRepositoryMetadata(ctx: ChangeRequestContext): Promise<ProviderRepositoryMetadata>;
+  async getRepositoryMetadata(owner: string, repo: string): Promise<ProviderRepositoryMetadata>;
   async getRepositoryMetadata(
-    owner: string,
-    repo: string
-  ): Promise<{
-    visibility: 'public' | 'private' | 'internal';
-    primary_language?: string;
-    languages: Record<string, number>;
-  }> {
-    // Fetch repository details
-    const { data: repoData } = await this.octokit.rest.repos.get({
-      owner,
-      repo,
-    });
-
-    // Fetch languages used in the repository
+    ownerOrContext: string | ChangeRequestContext,
+    repo?: string
+  ): Promise<ProviderRepositoryMetadata> {
+    const owner = typeof ownerOrContext === 'string' ? ownerOrContext : ownerOrContext.owner;
+    const resolvedRepo = typeof ownerOrContext === 'string' ? repo : ownerOrContext.repo;
+    if (!resolvedRepo) {
+      throw new Error('Repository name is required');
+    }
+    const { data: repoData } = await this.octokit.rest.repos.get({ owner, repo: resolvedRepo });
     const { data: languagesData } = await this.octokit.rest.repos.listLanguages({
       owner,
-      repo,
+      repo: resolvedRepo,
     });
-
     return {
       visibility: repoData.visibility as 'public' | 'private' | 'internal',
       primary_language: repoData.language || undefined,
@@ -46,16 +62,34 @@ export class GitHubClient {
    *
    * @param context - GitHub PR context (owner, repo, prNumber)
    */
+  async getChangedFiles(context: ChangeRequestContext): Promise<
+    Array<{
+      filename: string;
+      status: string;
+      additions: number;
+      deletions: number;
+      patch?: string;
+    }>
+  >;
   async getChangedFiles(context: GitHubPRContext): Promise<
     Array<{
       filename: string;
-      status: FileStatus;
+      status: string;
+      additions: number;
+      deletions: number;
+      patch?: string;
+    }>
+  >;
+  async getChangedFiles(context: ChangeRequestContext | GitHubPRContext): Promise<
+    Array<{
+      filename: string;
+      status: string;
       additions: number;
       deletions: number;
       patch?: string;
     }>
   > {
-    const { owner, repo, prNumber } = context;
+    const { owner, repo, prNumber } = this.toGitHubPRContext(context);
 
     // Use octokit.paginate for automatic pagination
     // This handles PRs with >100 files by fetching all pages
@@ -66,7 +100,7 @@ export class GitHubClient {
       per_page: 100,
     });
 
-    core.debug(`Fetched ${files.length} changed files from PR #${prNumber}`);
+    logger.debug(`Fetched ${files.length} changed files from PR #${prNumber}`);
 
     return files;
   }
@@ -95,6 +129,10 @@ export class GitHubClient {
     };
   }
 
+  async getChangeRequestMetadata(context: ChangeRequestContext): Promise<ProviderPRMetadata> {
+    return this.getPRMetadata(this.toGitHubPRContext(context));
+  }
+
   async findReviewComments(context: GitHubPRContext, marker: string) {
     const { owner, repo, prNumber } = context;
     const comments = await this.octokit.paginate(this.octokit.rest.pulls.listReviewComments, {
@@ -103,10 +141,21 @@ export class GitHubClient {
       pull_number: prNumber,
     });
     const existingComments = comments.filter(c => c.body?.includes(marker));
-    core.debug(
+    logger.debug(
       `Existing review comments ${existingComments.length ? `found (IDs: ${existingComments.map(c => c.id).join(', ')})` : 'not found'}`
     );
     return existingComments;
+  }
+
+  async findInlineComments(
+    context: ChangeRequestContext,
+    marker: string
+  ): Promise<ProviderCommentReference[]> {
+    const comments = await this.findReviewComments(this.toGitHubPRContext(context), marker);
+    return comments.map(comment => ({
+      id: comment.id,
+      body: comment.body ?? '',
+    }));
   }
 
   /**
@@ -128,12 +177,18 @@ export class GitHubClient {
 
       const existingComment = comments.find(c => c.body?.includes(marker));
       const commentId = existingComment?.id ?? null;
-      core.debug(`Existing review comment ${commentId ? `found (ID: ${commentId})` : 'not found'}`);
+      logger.debug(
+        `Existing review comment ${commentId ? `found (ID: ${commentId})` : 'not found'}`
+      );
       return commentId;
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown error';
       throw new Error(`Failed to find review comment: ${message}`);
     }
+  }
+
+  async findSummaryComment(context: ChangeRequestContext, marker: string): Promise<number | null> {
+    return this.findComment(this.toGitHubPRContext(context), marker);
   }
 
   /**
@@ -145,7 +200,7 @@ export class GitHubClient {
    */
   async createComment(context: GitHubPRContext, body: string): Promise<number> {
     const { owner, repo, prNumber } = context;
-    core.debug(`Creating comment for PR #${prNumber} with body: ${body}`);
+    logger.debug(`Creating comment for PR #${prNumber} with body: ${body}`);
 
     try {
       const { data } = await this.octokit.rest.issues.createComment({
@@ -162,6 +217,10 @@ export class GitHubClient {
     }
   }
 
+  async createSummaryComment(context: ChangeRequestContext, body: string): Promise<number> {
+    return this.createComment(this.toGitHubPRContext(context), body);
+  }
+
   /**
    * Updates an existing PR review comment
    *
@@ -171,7 +230,7 @@ export class GitHubClient {
    */
   async updateComment(context: GitHubPRContext, commentId: number, body: string): Promise<void> {
     const { owner, repo } = context;
-    core.debug(`Updating comment ${commentId} with body: ${body}`);
+    logger.debug(`Updating comment ${commentId} with body: ${body}`);
 
     try {
       await this.octokit.rest.issues.updateComment({
@@ -184,6 +243,14 @@ export class GitHubClient {
       const message = error instanceof Error ? error.message : 'Unknown error';
       throw new Error(`Failed to update review comment: ${message}`);
     }
+  }
+
+  async updateSummaryComment(
+    context: ChangeRequestContext,
+    commentId: number,
+    body: string
+  ): Promise<void> {
+    return this.updateComment(this.toGitHubPRContext(context), commentId, body);
   }
 
   /**
@@ -204,7 +271,7 @@ export class GitHubClient {
     body?: string
   ): Promise<number> {
     const { owner, repo, prNumber } = context;
-    core.debug(`Creating review for PR #${prNumber} with ${comments.length} inline comments`);
+    logger.debug(`Creating review for PR #${prNumber} with ${comments.length} inline comments`);
 
     try {
       const { data } = await this.octokit.rest.pulls.createReview({
@@ -217,12 +284,25 @@ export class GitHubClient {
         commit_id: commitId,
       });
 
-      core.debug(`Review created with ID: ${data.id}`);
+      logger.debug(`Review created with ID: ${data.id}`);
       return data.id;
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown error';
       throw new Error(`Failed to create review: ${message}`);
     }
+  }
+
+  async createInlineReview(
+    context: ChangeRequestContext,
+    comments: ProviderInlineComment[],
+    commitId?: string
+  ): Promise<number> {
+    return this.createReview(
+      this.toGitHubPRContext(context),
+      comments as InlineComment[],
+      'COMMENT',
+      commitId
+    );
   }
 
   /**
@@ -232,9 +312,15 @@ export class GitHubClient {
    * @returns Map of file path to line range and status
    */
   async getChangedFilesMap(
+    context: ChangeRequestContext
+  ): Promise<Map<string, { start: number; end: number; status: string }>>;
+  async getChangedFilesMap(
     context: GitHubPRContext
+  ): Promise<Map<string, { start: number; end: number; status: string }>>;
+  async getChangedFilesMap(
+    context: ChangeRequestContext | GitHubPRContext
   ): Promise<Map<string, { start: number; end: number; status: string }>> {
-    const files = await this.getChangedFiles(context);
+    const files = await this.getChangedFiles(this.toGitHubPRContext(context));
     const fileMap = new Map<string, { start: number; end: number; status: string }>();
 
     files.forEach(file => {
@@ -248,7 +334,7 @@ export class GitHubClient {
             status: file.status,
           });
         } else {
-          core.warning(`Skipping file '${file.filename}' due to patch parsing failure`);
+          logger.warning(`Skipping file '${file.filename}' due to patch parsing failure`);
         }
       } else {
         // For files without patch or removed files, set a default range
@@ -261,6 +347,16 @@ export class GitHubClient {
     });
 
     return fileMap;
+  }
+
+  buildLineUrl(
+    context: ChangeRequestContext,
+    commitSha: string,
+    file: string,
+    line: number,
+    _column?: number
+  ): string {
+    return `https://github.com/${context.owner}/${context.repo}/blob/${commitSha}/${file}#L${line}`;
   }
 
   /**
@@ -288,7 +384,7 @@ export class GitHubClient {
     }
 
     if (minLine === Number.MAX_SAFE_INTEGER || maxLine === 0) {
-      core.warning(
+      logger.warning(
         `Failed to parse patch line ranges. Patch format may be invalid or contain no valid hunks. Patch preview: ${patch.substring(0, 200)}`
       );
       return null;
